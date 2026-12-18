@@ -18,6 +18,8 @@ tags:
   - SSL Pinning
 ---
 
+**_Disclaimer:_** _This write-up is for educational purposes and authorized security research only. should only be used against applications you own or are explicitly authorized to test._
+
 # Agenda:
 1. [Introduction](#introduction)
 2. [RASP Strength](#rasp-strength)
@@ -25,3 +27,4 @@ tags:
 4. [Attack Surface & Runtime Analysis](#attack-surface-&-runtime-analysis)
 5. [Bypass Methodology](#bypass-methodology)
 6. [Conclusion](#conclusion)
+
