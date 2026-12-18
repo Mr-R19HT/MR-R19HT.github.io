@@ -24,7 +24,7 @@ tags:
 1. [Introduction](#introduction)
 2. [RASP Strength](#rasp-strength)
 3. [RASP Architecture](#rasp-architecture)
-4. [Attack Surface & Runtime Analysis](#attack-surface-&-runtime-analysis)
+4. [Attack Surface & Runtime Analysis](#attack-surface--runtime-analysis)
 5. [Bypass Methodology](#bypass-methodology)
 6. [Conclusion](#conclusion)
 
