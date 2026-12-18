@@ -124,3 +124,130 @@ Obfuscation made individual functions difficult to follow. Imported symbols and 
 I now knew which framework was responsible for the protection and had a list of APIs worth watching. What I still lacked was the execution flow connecting them.
 
 That made runtime tracing the next necessary step.
+
+### 4.3 Tracing
+#### 4.3.1 Overcoming Initial Instrumentation Challenges
+Runtime analysis introduced a new obstacle: the application consistently terminated shortly after Frida was introduced. That left little time to establish a stable session or inspect the framework.
+
+To continue, I used a **RootHide** tweak to make Frida usable in the jailbroken environment. This allowed me to resume instrumentation and inspect the application while it was running.
+
+With that obstacle addressed, I began by mapping the Objective-C surface exposed by the RASP framework its classes and methods.
+
+#### 4.3.2 Enumerating the RASP Framework's Objective-C Surface
+I used `frida-trace` to enumerate Objective-C methods belonging to classes within the `RASP` framework.
+
+```bash
+frida-trace -H ip:port -f app.com -m "*[RASP* *]"
+```
+
+The initial output revealed several classes with heavily randomized names and method selectors. One class that stood out was:
+`RASP.HSUOY.....`
+The class exposed 11 methods with obfuscated selectors. Another class, `RASP.H00db....`, appeared to be associated with the application's blocking, based on its `UIViewController` methods and the observed application behavior.
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/6.webp)
+
+The randomized class and method names made it difficult to infer their purpose from their names alone. However, enumerating these methods provided an initial map of the framework's Objective-C interface and gave me specific targets for further runtime investigation.
+
+I then narrowed the tracing scope to the suspected detection class and the class associated with the blocking behavior:
+
+```bash
+frida-trace -H ip:port -f app.com -m "*[RASP.HSUOY.... *]" -m "*[RASP.H00db.... *]"
+```
+Frida generated and loaded handlers for the selected methods, but that did not mean the methods had actually run. It only confirmed that the handlers were registered.
+
+I launched the app and reproduced the blocking behavior. The process terminated, but the expected Objective-C method-call traces never appeared.
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/7.webp)
+
+This suggested that the termination path was not visible through those methods alone. I expanded the investigation to native process-termination functions and lower-level runtime APIs.
+
+#### 4.3.3 Tracing Native Process Termination
+To find out how the process was terminating, I wrote a Frida tracing script to monitor functions such as `exit`, `_exit`, `abort`, `kill`, and related routines.
+
+The script also attempted to capture a stack trace whenever one of these functions was called. This let me investigate termination independently of the Objective-C methods I had monitored earlier.
+
+During execution, the tracing output revealed a call to:
+
+```c
+exit(-1);
+```
+
+The call occurred roughly two seconds after launch.
+
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/8.webp)
+
+This gave me a concrete termination event to investigate: the process was invoking the native `exit` function with a status of `-1`, rather than simply disappearing without an identifiable request.
+
+There was one limitation. The captured stack trace was empty, so I could not identify the immediate caller from this trace alone.
+
+I also monitored dyld-related functions, including `_dyld_image_count` and `_dyld_get_image_name`. Their activity showed that the framework was querying information about images loaded into the process.
+
+The relationship between these calls and the termination event was still unclear. I kept them as separate observations and continued tracing the native call paths.
+
+#### 4.3.4 Identifying Jailbreak-Related File Checks
+Next, I wanted to know whether the framework was checking the filesystem for jailbreak artifacts.
+
+I wrote another Frida script to monitor file-related APIs such as `access`, `stat`, `open`, and their variants. It filtered calls for paths commonly associated with jailbreak environments and captured stack traces for matching operations.
+
+This revealed several filesystem checks originating from the RASP framework, including:
+
+- `/var/jb`
+- `/private/preboot/jb`
+- `/var/apt`
+- `/var/dpkg`
+- `/var/log/apt`
+- `/var/lib/dpkg`
+- `/var/mobile/Library/Sileo`
+The captured call stacks also exposed offsets in the RASP binary associated with these operations.
+
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/9.webp)
+
+I found another important detail: not every jailbreak-related check came from the RASP framework. The application's own binary, `App.iOS`, also performed filesystem checks, including one involving `/private/jailbreak.txt`.
+
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/10.webp)
+
+So there were at least two sources of detection to distinguish: checks implemented by the application itself and checks performed by the RASP framework. From this point on, I tracked their origins separately.
+
+#### 4.3.5 Mapping the Detection Call Flow
+I then correlated the filesystem API traces with their backtraces to map the execution paths behind the observed checks.
+
+Several RASP offsets appeared repeatedly:
+
+| Observed offset | Initial observation                                                  |
+| --------------- | -------------------------------------------------------------------- |
+| `RASP+0x6f2c0`  | Associated with checks involving `/var/jb` and `/private/preboot/jb` |
+| `RASP+0x6cb5c`  | Associated with checks involving package-management paths            |
+| `RASP+0x84560`  | Appeared in the observed detection-related call flow                 |
+| `RASP+0x7f148`  | Appeared as a recurring caller in the captured traces                |
+| `RASP+0xb05c`   | Appeared in the broader execution path                               |
+| `RASP+0x4e3f4`  | Associated with the observed application redirection path            |
+
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/11.webp)
+
+These offsets gave me a starting map of the native paths involved in the observed detection activity.
+
+I had not yet established the exact responsibility of every function. For that reason, I treated the offsets as locations observed in the call flow not as definitive function identifications. Further binary analysis and tracing would be needed to validate their roles.
+
+The main open question was how these checks connected to the blocking behavior and the later process termination.
+
+#### 4.3.6 Investigating Early Framework Initialization
+The runtime traces had revealed several detection-related paths, but one question remained: why did the app terminate before many of my hooks could observe useful activity?
+
+That raised the possibility that some protection logic was initialized very early before the application's normal execution flow.
+
+To investigate, I returned to the framework's Mach-O structure and examined its `__mod_init_func` section. This section stores pointers to initialization routines, commonly called constructors. The dynamic loader executes these routines as the image is initialized, before the application's main execution flow begins.
+
+The Mach-O inspection revealed the following section in the framework:
+
+```text
+Segment: __DATA_CONST
+Section: __mod_init_func
+Address: 0x00000000008ec348
+Size:    0x0000000000000058
+```
+
+Since the target binary was ARM64, each function pointer occupied 8 bytes. Therefore, the section contained 11 initializer entries.
+
+This finding offered another possible explanation for why the application terminated before my Objective-C tracing handlers produced useful results.
+
+Instead of focusing only on APIs called later at runtime, I began investigating whether these initialization routines started the protection logic or registered the checks I had observed.
+
+The section metadata identified the table and its size, but it did not reveal which initializer was responsible for the behavior. That still required runtime investigation.
