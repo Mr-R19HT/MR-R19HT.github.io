@@ -245,9 +245,6 @@ Size:    0x0000000000000058
 ```
 
 Since the target binary was ARM64, each function pointer occupied 8 bytes. Therefore, the section contained 11 initializer entries.
-
 This finding offered another possible explanation for why the application terminated before my Objective-C tracing handlers produced useful results.
-
 Instead of focusing only on APIs called later at runtime, I began investigating whether these initialization routines started the protection logic or registered the checks I had observed.
-
 The section metadata identified the table and its size, but it did not reveal which initializer was responsible for the behavior. That still required runtime investigation.
