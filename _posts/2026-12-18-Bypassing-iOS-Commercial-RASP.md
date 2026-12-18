@@ -69,9 +69,9 @@ I started with two IPA packages of the same application: one with RASP enabled (
 The first question was simple: what actually changes when the protection is turned on?
 
 To answer it, I used `diff` to compare the contents of both packages, including their directory structures and bundled files.
-```
-diff -rq sec-on/Payload sec-off/Payload
-```
+  ```
+  diff -rq sec-on/Payload sec-off/Payload
+  ```
 The comparison revealed one notable difference: the SEC ON package contained an additional RASP framework in its `Frameworks` directory. That framework was absent from the SEC OFF package.
 ![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/2.webp)
 
@@ -91,10 +91,10 @@ The first obstacle appeared quickly: much of the decompiled output was heavily o
 Since decompilation provided limited insight, I switched to another source of clues: strings and imported symbols.
 
 I used `strings` to inspect the framework's imported APIs, filtering for functions related to process termination, debugging, dynamic loading, and runtime symbol resolution.
-
-```bash
-strings RASP | grep -Ei 'exit|abort|kill|ptrace|sysctl|dlopen|dlsym|dyld'
-```
+  
+  ```bash
+  strings RASP | grep -Ei 'exit|abort|kill|ptrace|sysctl|dlopen|dlsym|dyld'
+  ```
 
 The output contained several security-relevant imports: `_abort`, `_exit`, `_kill`, `_sysctl`, `_sysctlbyname`, `_dlsym`, and dyld APIs such as `__dyld_get_image_name`, `__dyld_image_count`, and `__dyld_register_func_for_add_image`.
 
@@ -104,11 +104,11 @@ These imports pointed toward areas worth investigating, including process termin
 
 Next, I searched for strings that might reveal common jailbreak or instrumentation indicators:
 
-```bash
-strings -a RASP | grep -Ei 'terminat|kill|exit|tamper|integrity|jailbreak|debugger|frida|block|denied|security'
-
-strings -a RASP | grep -Ei 'jail|cydia|substrate|sileo|checkra1n|unc0ver|palera1n|/var/jb|/private/preboot|/bin/bash|ssh|frida|debug|ptrace|simulator|emulator' | sort -u
-```
+  ```bash
+  strings -a RASP | grep -Ei 'terminat|kill|exit|tamper|integrity|jailbreak|debugger|frida|block|denied|security'
+  
+  strings -a RASP | grep -Ei 'jail|cydia|substrate|sileo|checkra1n|unc0ver|palera1n|/var/jb|/private/preboot|/bin/bash|ssh|frida|debug|ptrace|simulator|emulator' | sort -u
+  ```
 
 The searches did not reveal obvious plaintext jailbreak paths or recognizable Frida indicators. Most of the results were unrelated Swift runtime and Foundation symbols.
 ![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/5.webp)
