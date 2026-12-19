@@ -323,3 +323,167 @@ These entries confirmed that the instrumentation was capturing filesystem checks
 This broader view addressed a limitation from the earlier stages. A single API call, viewed in isolation, did not tell me which component initiated it or how it related to the application's blocking behavior.
 
 By recording the API, its arguments, the calling module, and the backtrace together, I could build a much clearer picture of what was happening at runtime.
+
+#### 4.3.9 Runtime Analysis Findings and Remaining Questions
+By this point, the investigation had moved well beyond the initial Objective-C traces. I had identified several types of runtime behavior associated with both the application and its RASP framework:
+
+- Native process-termination activity, including an observed `exit(-1)` invocation shortly after launch.
+- Runtime interaction with dyld image-inspection APIs.
+- Filesystem-based jailbreak checks originating from both the RASP framework and the application binary.
+- Recurring framework offsets associated with the observed detection-related call paths.
+- An initialization table in `__mod_init_func`, whose location and number of entries differed across the inspected applications.
+- An observed `abort` call path originating from `RASP+0xb2fe5c`.
+- Additional filesystem and process-related activity that required broader instrumentation to observe.
+
+There were still limitations. Some Objective-C handlers were registered but never produced method-call traces. Some termination events had no usable backtrace. And because the native code was obfuscated, I could not assign a definitive role to every observed offset without further validation.
+
+Even so, one thing had become clear: the protection could not be understood by looking at a single detection API or isolated function. The observed behavior involved several paths, including early framework initialization, filesystem checks, and process-control operations.
+
+##### 4.3.9.1 Interpreting the Initialization Results Across Applications
+After analyzing and bypassing the RASP implementation in the initial application, I extended the investigation to other applications using the same RASP product and version.
+
+The goal was to see whether the same weakness could be reproduced across different integrations and to build a reusable script rather than one that depended on application-specific modifications. The aim was to make it adaptable to applications using the tested product and version, not to claim a universal bypass for every RASP deployment.
+
+During this extended work, I found that the framework's initialization layout could differ between applications.
+
+In the initial application, Mach-O inspection identified the `__DATA_CONST.__mod_init_func` section with a size of `0x58`, corresponding to 11 function pointers on ARM64. In a later application, runtime inspection reported a `__mod_init_func` section under `__DATA` with a size of `0x18`, corresponding to 3 function pointers.
+
+The applications used the same RASP product and version, but their initialization sections did not have identical layouts. This does not imply a version mismatch or conflicting results. It shows that the way the framework is integrated can produce different binary layouts across applications.
+
+That difference shaped the reusable approach: the script had to discover the initialization section and count its entries dynamically, instead of relying on a fixed address or a hardcoded count.
+
+##### 4.3.9.2 Runtime Analysis Limitations
+Runtime tracing revealed several important behaviors, but it did not answer every question about the framework's internal logic.
+
+For example, imported dyld APIs alone did not prove that the framework registered or executed an image-loading callback. Likewise, observing termination-related APIs did not establish that one specific function caused every termination event.
+
+Some instrumentation attempts also ended before the expected callbacks could produce useful traces. As a result, the exact path behind every early termination remained unresolved.
+
+I therefore kept the analysis focused on what the experiments directly demonstrated: filesystem checks, observed termination behavior, initialization entries, and the ability to locate those entries at runtime.
+
+##### 4.3.9.3 From Runtime Investigation to Bypass Validation
+By this stage, I had a clearer picture of the framework's initialization behavior and several checks involved in its protection mechanisms.
+
+Testing other applications using the same RASP product and version also let me examine whether the findings extended beyond the original target.
+
+The next phase moved from observing the protection to actively testing a reusable bypass across different integrations. The implementation and validation are covered in the next section: **Bypass Methodology**.
+
+## Bypass Methodology
+With the runtime behavior better understood, I moved on to developing a practical bypass.
+
+Instead of patching detection functions one by one, I wanted to find a way to neutralize the protection without breaking the application's normal execution.
+
+It took several iterations. The first attempts either failed or produced only a partial result. Each one helped narrow down what was and was not working.
+
+I also wanted to know whether the final approach could be reused across multiple applications integrating the same RASP product and version, rather than being tied to a single target.
+
+### 5.1 Initial Bypass Attempts and Partial Results
+I began with attempts to remove or neutralize the protection directly. Neither approach initially produced an application that remained fully functional, but each revealed something useful about how the protection behaved.
+
+First, I tried removing the RASP framework from the application binary using Ghidra, then rebuilding and re-signing the IPA. On paper, this seemed like the most direct route: remove the protection component and launch the modified app.
+
+In practice, the application crashed at launch. This suggested that some form of integrity validation might be involved, although I did not independently confirm the exact cause. Removing the framework was therefore not a viable path forward.
+
+Next, I targeted the browser redirect triggered by the protection. I hooked `UIApplication`'s `openURL` method with Frida to stop the app from opening the RASP block-page URL.
+
+The hook did intercept the redirect, as the Frida output confirmed. But the application still terminated. Blocking the redirect alone did not stop the underlying enforcement behavior.
+
+I then tried patching selected function entries inside `RxeSwift` at runtime using Frida. I replaced the targeted entries with ARM64 `RET` instructions, aiming to stop the corresponding detection or enforcement paths from continuing.
+
+This changed the outcome. Instead of terminating shortly after launch or redirecting to the browser, the application reached the login screen without crashing.
+
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/17.webp)
+
+Reaching the login screen looked promising, but the application was still not usable. I could not perform basic actions such as changing the language or entering login credentials. The process stayed alive, yet the interface appeared frozen.
+
+This was a **partial bypass, not a functional one**. The patches prevented the observed termination behavior, but they did not preserve normal application functionality. The premature returns may have interfered with execution paths the app needed, although I had not established the exact cause of the freeze.
+
+That was an important lesson from the early attempts: keeping the process alive or blocking a redirect does not, by itself, mean the protection has been bypassed. The application must also retain its normal execution flow and remain usable.
+
+### 5.2 Preparing the Runtime Instrumentation Environment
+Before I could develop the final approach, I needed a reliable instrumentation environment. The application's early termination behavior had made it difficult to use Frida consistently and continue examining the protection.
+
+I used a RootHide tweak to make Frida usable in the jailbroken environment. This allowed me to resume tracing and collect runtime information.
+
+To be clear, RootHide was an instrumentation aid it was **not** the mechanism that bypassed the RASP. Its role was to let me continue the investigation with Frida.
+
+With that distinction established, I could focus on the framework's initialization process and how to stop its protection routines from running during startup.
+
+### 5.3 Achieving a Functional Runtime Bypass
+The breakthrough came from revisiting the framework's `__mod_init_func` section. This Mach-O section contains pointers to initialization routines that run when the framework is loaded.
+
+In the initial application, the section was under `__DATA_CONST` and measured `0x58` bytes. On ARM64, that corresponded to 11 initializer entries.
+
+This suggested a different strategy. Rather than patching individual functions after the framework had begun executing, I could target the initializer table before those routines ran.
+
+I spawned the application in a suspended state with Frida, located the RASP framework, and modified its initialization entries before execution continued.
+
+I then allocated a small ARM64 stub containing a `RET` instruction and redirected each initializer pointer to that stub. When the dynamic loader reached those entries, execution returned immediately instead of entering the original initializer routines.
+
+```javascript
+var stub = Memory.alloc(Process.pageSize);
+Memory.protect(stub, Process.pageSize, "rwx");
+stub.writeU32(0xD65F03C0); // ARM64: RET
+
+for (var i = 0; i < initCount; i++) {
+    var slot = initTableAddr.add(i * 8);
+    Memory.protect(slot, 8, "rw-");
+    slot.writePointer(stub);
+}
+```
+The script also retained an `openURL` hook as an additional safeguard against browser redirects. The core bypass, however, was the redirection of the framework's initializer pointers.
+
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/18.webp)
+
+This time, the result was different: the application launched, reached the login screen, and remained interactive. Unlike the earlier patches, this approach did not leave the interface frozen.
+
+With the RASP initialization neutralized, I was then able to bypass the application's jailbreak detection and SSL pinning. This allowed normal interaction with the app and inspection of its network traffic.
+
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/19.webp)
+
+### 5.4 Developing a Reusable Bypass
+Once the bypass worked in the initial application, I wanted to test whether the same technique would work against other apps using the same RASP product and version.
+
+I did not want a separate, application-specific script for every target. The aim was to build one reusable Frida script that could find the framework's initialization table and process its entries dynamically.
+
+That meant moving away from fixed addresses and hardcoded initializer counts. The script was extended to inspect the loaded framework's Mach-O structure, locate `__mod_init_func`, determine the number of entries, and redirect their pointers to the return stub.
+
+But neutralizing initialization was not the only part of the reusable approach. Further tracing showed that jailbreak-related checks could still be performed through filesystem APIs. To handle those paths, I added a **Fake File Checks** layer.
+
+This layer intercepts APIs commonly used to check whether files or directories exist. It covers `access`, `stat`, `lstat`, and `open`, along with selected `NSFileManager` methods such as `fileExistsAtPath:`.
+
+The script keeps a list of known jailbreak-related path patterns. If an intercepted call matches one of those patterns, the hook returns a result indicating that the file or directory is unavailable. At the C API level, the function returns `-1`; the corresponding `NSFileManager` checks return `NO`. Calls involving paths outside the configured patterns are passed to the original implementations.
+
+The checks are selective: ordinary filesystem operations continue through the original APIs, while the targeted jailbreak artifacts are made to appear unavailable.
+
+The script also includes handling for process-related behavior. It hooks termination functions such as `abort`, `exit`, and `_exit`, and includes additional handling for `fork`. These components address other termination and detection paths encountered during the investigation.
+
+One important finding emerged during this stage: applications using the same RASP product and version did not necessarily have the same Mach-O layout.
+
+The initial application had 11 entries under `__DATA_CONST.__mod_init_func`. Another application had only 3 entries under `__DATA.__mod_init_func`, with a section size of `0x18` bytes.
+
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/20.webp)
+
+In other words, the same RASP solution could appear in different applications with different binary layouts. A reusable script therefore could not depend on a fixed address, a specific segment name, or a predefined number of entries.
+
+By locating the section and counting its entries at runtime, the script could adapt to these differences without manual changes for each application.
+
+### 5.5 Cross-Application Validation
+The final step was to test the reusable script against multiple applications using the same RASP product and version.
+
+I tested it against several applications, including targets with different initializer-table layouts. The same general approach successfully neutralized the RASP initialization and allowed the applications to launch and operate normally.
+
+This showed that the bypass was not tied to the original application's binary layout. The script could locate the relevant initialization section dynamically and handle different numbers of entries across applications.
+
+The tests demonstrated that the approach could be reused against multiple applications protected by the same RASP product and version, rather than serving as a one-off bypass for a single target.
+
+The key is that the script targets the framework's initialization mechanism not a fixed, application-specific address.
+
+## Conclusion
+This investigation showed how static analysis and runtime instrumentation can work together to uncover and bypass a commercial iOS RASP solution. By locating the framework's `__mod_init_func` section and redirecting its initializer pointers, I achieved a functional bypass that preserved normal application behavior.
+
+The resulting Frida script dynamically handles different initializer-table layouts and was successfully tested against multiple applications using the same RASP product and version. After bypassing the RASP, I was also able to bypass the applications' jailbreak detection and SSL pinning, interact with them normally, and inspect their network traffic.
+
+Like **Phinks** building power with every rotation of his arm, each tracing session brought me closer to understanding the RASP's inner workings. Every hook, every trace, and every failed attempt added another piece to the puzzle.
+
+**Sometimes, the breakthrough isn't about hitting harder. It's about knowing exactly where to strike.**
