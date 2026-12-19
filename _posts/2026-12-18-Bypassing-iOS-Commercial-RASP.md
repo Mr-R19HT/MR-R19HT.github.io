@@ -251,3 +251,75 @@ This finding offered another possible explanation for why the application termin
 Instead of focusing only on APIs called later at runtime, I began investigating whether these initialization routines started the protection logic or registered the checks I had observed.
 
 The section metadata identified the table and its size, but it did not reveal which initializer was responsible for the behavior. That still required runtime investigation.
+
+#### 4.3.7 Dynamic Discovery of Initialization Entries
+The first inspection gave me the table's location and size for that particular build. But hardcoding that address would make the approach fragile: another build could have a different layout or section size.
+
+I wanted the script to find the section on its own. So I built a Frida script that inspected the framework's Mach-O load commands at runtime.
+
+It read the loaded image's Mach-O header, identified the relevant segments, and searched their section tables for `__mod_init_func`. Once found, it extracted the section's virtual address and size, which could then be used to calculate the number of initializer entries.
+
+That work exposed an important address-resolution issue.
+
+In a later framework build, the script identified the following section:
+
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/12.webp)
+
+The section size was `0x18`, which meant it contained three 64-bit initializer entries. Yet attempts to access those entries failed.
+
+After reviewing the Mach-O parsing and address calculation, I found the issue: the script was treating the section's virtual address as though it were already an absolute process address. It was not. The runtime address had to account for the module's load base and the virtual address of its `__TEXT` segment.
+
+The corrected calculation was:
+
+```text
+runtime_address = module.base + section_vmaddr - text_vmaddr;
+```
+
+In Frida, this was implemented as:
+
+```javascript
+var initAddr = mod.base.add(initVmaddr - textVmaddr);
+```
+
+This distinction was important because a virtual address taken from the Mach-O metadata is not, by itself, a valid absolute process address. The correct runtime location must account for the image's loading base and address layout.
+
+After correcting the address calculation, the initializer table could be located and its entries processed. The subsequent output showed:
+
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/13.webp)
+
+This confirmed that the updated script identified three entries and reported each slot as successfully replaced with the stub.
+
+This investigation also highlighted why dynamically locating Mach-O sections is more reliable than assuming that a particular framework build will always use the same fixed offset or number of initializer entries.
+
+#### 4.3.8 Expanding Runtime Tracing Beyond the Initial Checks
+Finding the initialization table was not the end of the investigation. I continued expanding the instrumentation to capture other detection paths and check whether the framework used alternative APIs.
+
+One detail stood out: filesystem checks continued to appear through `access()`. Monitoring only the APIs I had focused on earlier was clearly not enough to capture every relevant operation.
+
+I combined the tracing logic into a broader diagnostic script covering several types of runtime activity:
+
+- Filesystem operations such as `access`, `stat`, `lstat`, `open`, and related functions.
+- Process-related operations, including `fork`, `exit`, `kill`, and `raise`.
+- URL-related Objective-C methods, including `UIApplication` URL-handling methods.
+- Objective-C filesystem operations through `NSFileManager`.
+- Exception and crash information, including the exception type, program counter, link register, and available stack trace.
+
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/14.webp)
+
+For matching filesystem checks, the script also recorded backtraces. This allowed me to connect each operation to its originating module and distinguish RASP activity from checks performed by the application itself.
+
+I also added a Frida exception handler for crash investigation. It captured the available execution context and generated a backtrace when an exception occurred, providing visibility into failures that ordinary API tracing could not explain.
+
+One captured termination trace showed an `abort` event originating inside the RASP framework:
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/15.webp)
+
+The backtrace passed through `RASP+0xb2fe5c` before reaching the system-level abort implementation. That gave me a concrete location in the framework to investigate further.
+
+The filesystem diagnostics also captured checks against known jailbreak-related paths. Examples included:
+![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/16.webp)
+
+These entries confirmed that the instrumentation was capturing filesystem checks associated with common jailbreak and instrumentation artifacts.
+
+This broader view addressed a limitation from the earlier stages. A single API call, viewed in isolation, did not tell me which component initiated it or how it related to the application's blocking behavior.
+
+By recording the API, its arguments, the calling module, and the backtrace together, I could build a much clearer picture of what was happening at runtime.
