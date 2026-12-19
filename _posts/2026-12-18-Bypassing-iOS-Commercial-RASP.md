@@ -196,6 +196,7 @@ This revealed several filesystem checks originating from the RASP framework, inc
 - `/var/log/apt`
 - `/var/lib/dpkg`
 - `/var/mobile/Library/Sileo`
+
 The captured call stacks also exposed offsets in the RASP binary associated with these operations.
 
 ![image](/assets/img/ios-pentesting/bypass-ios-commercial-rasp/9.webp)
